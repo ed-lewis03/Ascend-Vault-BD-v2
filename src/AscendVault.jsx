@@ -375,12 +375,14 @@ function GitHubTree({ repoId, owner, repo, onImport }) {
 }
 
 // ── GitHub Modal ────────────────────────────────────────────────
-function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
-  const [view, setView] = useState("repos"); // "repos" | "browse"
+function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport, onSynced }) {
+  const [view, setView] = useState("repos");
   const [activeRepo, setActiveRepo] = useState(null);
   const [ownerRepo, setOwnerRepo] = useState("");
   const [pat, setPat] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [syncing, setSyncing] = useState(null); // repo id being synced
+  const [syncResult, setSyncResult] = useState(null);
   const [error, setError] = useState(null);
   const inputRef = useRef(null);
 
@@ -396,8 +398,24 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
       const connected = await api.github.connect(owner, repo, pat.trim());
       onAddRepo(connected);
       setOwnerRepo(""); setPat("");
-    } catch (e) { setError(e.message); }
+      // Auto-sync all files
+      setSyncing(connected.id);
+      const result = await api.github.sync(connected.id);
+      setSyncResult(result);
+      setSyncing(null);
+      if (onSynced) onSynced();
+    } catch (e) { setError(e.message); setSyncing(null); }
     setConnecting(false);
+  };
+
+  const syncRepo = async (repoId) => {
+    setSyncing(repoId); setSyncResult(null); setError(null);
+    try {
+      const result = await api.github.sync(repoId);
+      setSyncResult(result);
+      if (onSynced) onSynced();
+    } catch (e) { setError(e.message); }
+    setSyncing(null);
   };
 
   const browse = (repo) => { setActiveRepo(repo); setView("browse"); };
@@ -461,6 +479,9 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
                       </div>
                     </div>
                     <div style={{ display:"flex", gap:6 }}>
+                      <button onClick={() => syncRepo(r.id)} disabled={syncing===r.id} style={{...S.btnP, padding:"5px 12px", fontSize:11}}>
+                        {syncing===r.id ? "Syncing..." : "Sync All"}
+                      </button>
                       <button onClick={() => browse(r)} style={{...S.btnS, padding:"5px 12px", fontSize:11}}>Browse</button>
                       <button onClick={() => onRemoveRepo(r.id)} style={{...S.iconBtn, color:"#e55"}}><I.Trash /></button>
                     </div>
@@ -470,7 +491,8 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
             </div>
 
             <div style={{ padding:"8px 18px", borderTop:"1px solid var(--border)", fontSize:9, color:"var(--text-muted)", fontFamily:"var(--font-mono)", letterSpacing:0.5 }}>
-              PATs stored locally in browser · requires repo scope for private repos
+              {syncResult && <span style={{ color:"var(--green)" }}>Synced: {syncResult.imported} imported, {syncResult.skipped} already in vault{syncResult.errors?.length > 0 ? `, ${syncResult.errors.length} errors` : ""}</span>}
+              {!syncResult && "PATs encrypted server-side · connect then Sync All to import files"}
             </div>
           </div>
         ) : (
@@ -507,30 +529,49 @@ function LoginScreen({ onAuth }) {
     setLoading(false);
   };
 
+  const css = `
+    :root {
+      --bg:#0c0e13;--bg-deep:#090b10;
+      --surface:#14161d;--surface-hover:#1a1d27;
+      --border:#222639;--border-light:#2a2f42;
+      --text:#e2e5ef;--text-secondary:#969db5;--text-muted:#555c72;
+      --accent:#5b8af5;--accent-dim:rgba(91,138,245,0.1);--accent-glow:rgba(91,138,245,0.22);
+      --font-display:'Outfit',sans-serif;
+      --font-body:'DM Sans',sans-serif;
+      --font-mono:'JetBrains Mono',monospace;
+    }
+    *{margin:0;padding:0;box-sizing:border-box;}
+    input:focus{border-color:var(--accent)!important;box-shadow:0 0 0 2px var(--accent-glow);}
+    button:hover:not(:disabled){opacity:0.88;}
+  `;
+
   return (
-    <div style={{ height:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"#0c0e13", fontFamily:"'Outfit',sans-serif" }}>
-      <div style={{ background:"#14161d", borderRadius:14, border:"1px solid #222639", width:"min(380px,90vw)", padding:28 }}>
-        <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:20 }}>
-          <I.Db />
-          <span style={{ fontSize:18, fontWeight:800, color:"#e2e5ef" }}>Ascend Vault</span>
+    <>
+      <style>{css}</style>
+      <div style={{ height:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"#0c0e13", fontFamily:"'Outfit',sans-serif" }}>
+        <div style={{ background:"#14161d", borderRadius:14, border:"1px solid #222639", width:"min(380px,90vw)", padding:28 }}>
+          <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:20 }}>
+            <I.Db />
+            <span style={{ fontSize:18, fontWeight:800, color:"#e2e5ef" }}>Ascend Vault</span>
+          </div>
+          <div style={{ display:"flex", gap:8, marginBottom:16 }}>
+            <button onClick={()=>setMode("login")} style={{...S.btnS, flex:1, background:mode==="login"?"rgba(91,138,245,0.1)":"transparent", color:mode==="login"?"#5b8af5":"#555c72"}}>Login</button>
+            <button onClick={()=>setMode("register")} style={{...S.btnS, flex:1, background:mode==="register"?"rgba(91,138,245,0.1)":"transparent", color:mode==="register"?"#5b8af5":"#555c72"}}>Register</button>
+          </div>
+          <label style={S.label}>Username</label>
+          <input ref={r} value={username} onChange={e=>setUsername(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
+          <label style={S.label}>Password</label>
+          <input type="password" value={password} onChange={e=>setPassword(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
+          {error && <div style={{ marginTop:10, fontSize:11.5, color:"#e55" }}>{error}</div>}
+          <button onClick={submit} disabled={loading} style={{...S.btnP, width:"100%", justifyContent:"center", marginTop:16}}>
+            {loading ? "..." : mode === "login" ? "Login" : "Create Account"}
+          </button>
+          <button onClick={()=>onAuth(null)} style={{...S.btnS, width:"100%", marginTop:8, textAlign:"center", justifyContent:"center", display:"flex"}}>
+            Skip (no auth)
+          </button>
         </div>
-        <div style={{ display:"flex", gap:8, marginBottom:16 }}>
-          <button onClick={()=>setMode("login")} style={{...S.btnS, flex:1, background:mode==="login"?"var(--accent-dim)":"transparent", color:mode==="login"?"var(--accent)":"var(--text-muted)"}}>Login</button>
-          <button onClick={()=>setMode("register")} style={{...S.btnS, flex:1, background:mode==="register"?"var(--accent-dim)":"transparent", color:mode==="register"?"var(--accent)":"var(--text-muted)"}}>Register</button>
-        </div>
-        <label style={S.label}>Username</label>
-        <input ref={r} value={username} onChange={e=>setUsername(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
-        <label style={S.label}>Password</label>
-        <input type="password" value={password} onChange={e=>setPassword(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
-        {error && <div style={{ marginTop:10, fontSize:11.5, color:"#e55" }}>{error}</div>}
-        <button onClick={submit} disabled={loading} style={{...S.btnP, width:"100%", justifyContent:"center", marginTop:16}}>
-          {loading ? "..." : mode === "login" ? "Login" : "Create Account"}
-        </button>
-        <button onClick={()=>onAuth(null)} style={{...S.btnS, width:"100%", marginTop:8, textAlign:"center", justifyContent:"center", display:"flex"}}>
-          Skip (no auth)
-        </button>
       </div>
-    </div>
+    </>
   );
 }
 
@@ -1110,6 +1151,7 @@ export default function AscendVault() {
           setGhRepos(prev => prev.filter(r => r.id !== repoId));
         }}
         onImport={(entry) => setEntries(prev => [entry, ...prev])}
+        onSynced={() => api.entries.list().then(e => setEntries(e || []))}
       />}
     </>
   );

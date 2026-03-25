@@ -156,10 +156,23 @@ async def upload_file(
     if len(content) > MAX_UPLOAD_SIZE_MB * 1024 * 1024:
         raise HTTPException(413, f"File too large (max {MAX_UPLOAD_SIZE_MB}MB)")
 
-    try:
-        text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(400, "Binary files not supported — text/UTF-8 only")
+    # Try binary document parsing first
+    from app.services.doc_parser import can_parse, parse_file
+    filename = file.filename or ""
+    if can_parse(filename):
+        try:
+            text = parse_file(filename, content)
+            if not text.strip():
+                raise HTTPException(400, f"No text content extracted from {filename}")
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(400, f"Failed to parse {filename}: {str(e)}")
+    else:
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(400, "Binary files not supported — upload docx, pptx, pdf, xlsx, or text files")
 
     entry_key = key or file.filename or f"upload-{uuid.uuid4().hex[:8]}"
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else ["upload"]

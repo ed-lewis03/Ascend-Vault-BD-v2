@@ -1,8 +1,56 @@
 """Ace chat router — Claude proxy with smart context, streaming, rate limiting, and tool use."""
 
 import json
+import re
 
 import anthropic
+
+
+def _clean_response(text: str) -> str:
+    """Strip markdown and convert narrative paragraphs to bullets."""
+    # Replace **bold** with CAPS
+    text = re.sub(r'\*\*(.+?)\*\*', lambda m: m.group(1).upper(), text)
+    # Replace *italic* with plain text
+    text = re.sub(r'\*(.+?)\*', lambda m: m.group(1), text)
+    # Remove stray asterisks
+    text = text.replace('*', '')
+    # Replace ## headers with ALL CAPS
+    text = re.sub(r'^#{1,4}\s*(.+)$', lambda m: m.group(1).upper(), text, flags=re.MULTILINE)
+
+    # Convert narrative paragraphs to bullets
+    lines = text.split('\n')
+    result = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            result.append('')
+            continue
+        # Already a bullet, number, or header — keep as-is
+        if stripped.startswith('-') or stripped.startswith('•'):
+            result.append(stripped)
+            continue
+        if re.match(r'^\d+[\.\)]\s', stripped):
+            result.append(stripped)
+            continue
+        # ALL CAPS line = section header, keep as-is
+        if stripped == stripped.upper() and len(stripped) > 2 and stripped.isalpha() or re.match(r'^[A-Z][A-Z &/\-]+$', stripped):
+            result.append(stripped)
+            continue
+        # Short line (likely already structured) — keep
+        if len(stripped) < 60:
+            result.append(stripped)
+            continue
+        # Long narrative line — split into bullet(s) by sentences
+        sentences = re.split(r'(?<=[.!?])\s+', stripped)
+        if len(sentences) > 1:
+            for s in sentences:
+                s = s.strip()
+                if s:
+                    result.append(f'- {s}')
+        else:
+            result.append(f'- {stripped}')
+
+    return '\n'.join(result)
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -180,6 +228,9 @@ async def ace_chat(body: ChatRequest, request: Request, db: AsyncSession = Depen
     except Exception as e:
         reply = f"Error: {str(e)}"
 
+    # Strip markdown asterisks — UI doesn't render them
+    reply = _clean_response(reply)
+
     # Persist assistant reply
     await chat_service.add_message(db, session_id, "assistant", reply)
     await event_service.log_event(db, "chat.message", session_id)
@@ -230,22 +281,29 @@ async def ace_chat_stream(body: ChatRequest, request: Request, db: AsyncSession 
             client = _get_client()
             yield {"event": "start", "data": json.dumps({"session_id": session_id})}
 
-            async with client.messages.stream(
+            response = await client.messages.create(
                 model=ANTHROPIC_MODEL,
                 max_tokens=ACE_MAX_TOKENS,
                 system=system_prompt,
                 messages=api_messages,
-            ) as stream:
-                async for text in stream.text_stream:
-                    full_reply += text
-                    yield {"event": "text", "data": text}
+            )
+            full_reply = "".join(
+                block.text for block in response.content if block.type == "text"
+            ) or "Done."
+            full_reply = _clean_response(full_reply)
+
+            # Send cleaned response — encode newlines for SSE transport
+            # SSE spec treats \n in data as separate data fields, so we escape them
+            encoded = full_reply.replace('\n', '\\n')
+            yield {"event": "text", "data": encoded}
 
             yield {"event": "done", "data": json.dumps({"session_id": session_id})}
         except Exception as e:
             full_reply = f"Error: {str(e)}"
             yield {"event": "error", "data": str(e)}
 
-        # Persist the complete reply
+        # Persist the complete reply (cleaned)
+        full_reply = _clean_response(full_reply)
         async with SessionLocal() as persist_db:
             await chat_service.add_message(persist_db, session_id, "assistant", full_reply)
             await event_service.log_event(persist_db, "chat.message", session_id)

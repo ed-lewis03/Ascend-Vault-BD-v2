@@ -110,7 +110,7 @@ export const chat = {
             buffer = lines.pop();
             for (const line of lines) {
               if (line.startsWith("data: ")) {
-                const data = line.slice(6);
+                const data = line.slice(6).replace(/\\n/g, '\n');
                 // Try to detect event type from previous line
                 onText(data);
               } else if (line.startsWith("event: start")) {
@@ -147,6 +147,8 @@ export const github = {
     request(`/github/repos/${repoId}/file?path=${encodeURIComponent(path)}`),
   importFile: (repoId, path, key, tags) =>
     request(`/github/repos/${repoId}/import`, { method: "POST", body: JSON.stringify({ path, key: key || null, tags: tags || [] }) }),
+  sync: (repoId) =>
+    request(`/github/repos/${repoId}/sync`, { method: "POST" }),
 };
 
 // ── Events ──────────────────────────────────────────────────────

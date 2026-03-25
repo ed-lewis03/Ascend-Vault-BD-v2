@@ -54,6 +54,16 @@ async def get_file(repo_id: int, path: str = Query(...), db: AsyncSession = Depe
         raise HTTPException(400, str(e))
 
 
+@router.post("/repos/{repo_id}/sync")
+async def sync_repo(repo_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    """Auto-import all text files from a connected repo into vault entries."""
+    try:
+        result = await github_service.sync_repo(db, request.app.state.qdrant, repo_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return result
+
+
 @router.post("/repos/{repo_id}/import", response_model=EntryResponse, status_code=201)
 async def import_file(
     repo_id: int,

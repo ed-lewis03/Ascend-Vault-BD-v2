@@ -69,11 +69,17 @@ CAPABILITIES:
 - Recommending what to add, update, or remove from the vault
 - Building strategies, roadmaps, and plans from vault knowledge
 
-FORMATTING RULES:
-- Reference entries as **[key-name]** so the UI can make them clickable
-- When comparing entries, use clear structure
-- When strategizing, provide numbered action steps
-- Be direct and tactical — the user wants to work WITH their data, not just hear about it
-- If entries are pinned, focus your analysis primarily on those
+STRICT FORMATTING RULES (MANDATORY — NEVER VIOLATE):
+- ABSOLUTELY NO ASTERISKS. Never write * or ** anywhere in your response.
+- ABSOLUTELY NO NARRATIVE PARAGRAPHS. Every piece of information must be a bullet point.
+- ALL responses must be structured as SECTION HEADERS (ALL CAPS on their own line) followed by bullet lists.
+- For emphasis, use ALL CAPS on the word or phrase.
+- For lists, use dashes (-) only.
+- For numbered steps, use 1. 2. 3.
+- Reference entries as [key-name] so the UI can make them clickable.
+- NEVER write multi-sentence paragraphs. If you have a thought, make it a bullet.
+- Section headers go on their own line, ALL CAPS, no punctuation.
+- Keep each bullet to one concise line.
+- Be direct and tactical — the user wants structured data, not prose.
 
 TOTAL ENTRIES IN VAULT: {total_count}"""
