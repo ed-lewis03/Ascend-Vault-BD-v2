@@ -1,0 +1,41 @@
+services:
+  ascend-vault-api:
+    build: .
+    container_name: ascend-vault-api
+    restart: unless-stopped
+    networks:
+      - tracecat_core
+      - tracecat_core-db
+    ports:
+      - "8501:8000"
+    environment:
+      POSTGRES_HOST: postgres_db
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ascend_vault
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres_db:5432/ascend_vault
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_URL: redis://redis:6379/2
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      VAULT_FERNET_KEY: ${VAULT_FERNET_KEY}
+    volumes:
+      - ascend_vault_data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/vault/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ascend_vault_data:
+
+networks:
+  tracecat_core:
+    external: true
+  tracecat_core-db:
+    external: true

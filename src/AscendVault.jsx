@@ -1,12 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-
-const STORAGE_KEY = "ascend-vault-entries";
-const CHAT_KEY = "ascend-vault-chat";
-const PINNED_KEY = "ascend-vault-pinned";
-const GITHUB_KEY = "ascend-vault-github";
+import * as api from "./api.js";
+import { setToken, getToken } from "./api.js";
 
 // ── Helpers ──────────────────────────────────────────────────────
-function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function timeAgo(ts) {
   const s = Math.floor((Date.now() - ts) / 1000);
   if (s < 60) return "now";
@@ -40,89 +36,7 @@ const I = {
   Back:()=><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M10 2L4 8l6 6"/></svg>,
 };
 
-// ── Storage ──────────────────────────────────────────────────────
-async function sGet(k) { try { const r = await window.storage.get(k); return r ? JSON.parse(r.value) : null; } catch { return null; } }
-async function sSet(k, v) { try { await window.storage.set(k, JSON.stringify(v)); } catch(e) { console.error(e); } }
 
-// ── GitHub API ──────────────────────────────────────────────────
-async function ghFetch(path, pat) {
-  const res = await fetch(`https://api.github.com${path}`, {
-    headers: { Authorization: `Bearer ${pat}`, Accept: "application/vnd.github.v3+json" },
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`GitHub ${res.status}: ${res.statusText}${body ? ` — ${body.slice(0, 120)}` : ""}`);
-  }
-  return res.json();
-}
-
-async function ghFileContent(owner, repo, path, pat) {
-  const data = await ghFetch(`/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}`, pat);
-  if (data.size > 1048576) throw new Error("File too large (>1MB)");
-  if (data.encoding === "base64") return atob(data.content.replace(/\n/g, ""));
-  if (data.content) return data.content;
-  throw new Error("Binary or unsupported file");
-}
-
-// ── Claude API (proxied through Vite dev server) ─────────────────
-async function askClaude(messages, entries, pinnedIds) {
-  const pinned = entries.filter(e => pinnedIds.includes(e.id));
-  const unpinned = entries.filter(e => !pinnedIds.includes(e.id));
-
-  const pinnedDetail = pinned.map(e =>
-    `PINNED [${e.key}] (tags: ${e.tags.join(", ") || "none"})\n${e.value}`
-  ).join("\n\n");
-
-  const unpinnedSummary = unpinned.map(e =>
-    `[${e.key}] (tags: ${e.tags.join(", ") || "none"}) — ${e.value.slice(0, 150)}${e.value.length > 150 ? "…" : ""}`
-  ).join("\n");
-
-  const sys = `You are Ace — the AI strategist inside Ascend Vault, Bis_Dev's agent repository tool.
-
-ROLE: You help the user find, analyze, cross-reference, and strategize with their vault content. You are a tactical advisor, not just a search engine.
-
-PINNED ENTRIES (full content — user explicitly wants to focus on these):
-${pinnedDetail || "(none pinned)"}
-
-OTHER VAULT ENTRIES (summaries):
-${unpinnedSummary || "(no other entries)"}
-
-CAPABILITIES:
-- Deep analysis of specific entries — compare, contrast, find gaps
-- Strategic planning using vault content as context
-- Cross-referencing entries to find patterns, dependencies, conflicts
-- Generating action items and next steps from stored data
-- Recommending what to add, update, or remove from the vault
-- Building strategies, roadmaps, and plans from vault knowledge
-
-FORMATTING RULES:
-- Reference entries as **[key-name]** so the UI can make them clickable
-- When comparing entries, use clear structure
-- When strategizing, provide numbered action steps
-- Be direct and tactical — the user wants to work WITH their data, not just hear about it
-- If entries are pinned, focus your analysis primarily on those
-
-TOTAL ENTRIES IN VAULT: ${entries.length}`;
-
-  const response = await fetch("/api/claude", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 2000,
-      system: sys,
-      messages: messages.map(m => ({ role: m.role, content: m.text })),
-    }),
-  });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`API error ${response.status}: ${err.slice(0, 200)}`);
-  }
-
-  const data = await response.json();
-  return data.content?.map(b => b.type === "text" ? b.text : "").join("") || "Could not process request.";
-}
 
 // ── Styles ───────────────────────────────────────────────────────
 const S = {
@@ -179,7 +93,7 @@ function AddModal({ onClose, onAdd }) {
   useEffect(() => { r.current?.focus(); }, []);
   const submit = () => {
     if (!key.trim() || !value.trim()) return;
-    onAdd({ id:uid(), key:key.trim(), value:value.trim(), tags:tags.split(",").map(t=>t.trim()).filter(Boolean), created:Date.now() });
+    onAdd({ key:key.trim(), value:value.trim(), tags:tags.split(",").map(t=>t.trim()).filter(Boolean) });
     onClose();
   };
   return (
@@ -203,7 +117,7 @@ function AddModal({ onClose, onAdd }) {
 }
 
 // ── Entry detail overlay ─────────────────────────────────────────
-function EntryOverlay({ entry, onClose, onDelete, onPin, isPinned, onEdit }) {
+function EntryOverlay({ entry, onClose, onDelete, onPin, isPinned, onEdit, onVersions }) {
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState(entry.value);
@@ -221,11 +135,12 @@ function EntryOverlay({ entry, onClose, onDelete, onPin, isPinned, onEdit }) {
         <div style={{ padding:"16px 20px", borderBottom:"1px solid var(--border)", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
           <div>
             <h2 style={{ margin:0, fontSize:18, fontWeight:800, color:"var(--accent)", fontFamily:"var(--font-mono)", letterSpacing:-0.3 }}>{entry.key}</h2>
-            <span style={{ fontSize:10, color:"var(--text-muted)" }}>Added {new Date(entry.created).toLocaleString()}</span>
+            <span style={{ fontSize:10, color:"var(--text-muted)" }}>Added {new Date(entry.created_at).toLocaleString()}</span>
           </div>
           <div style={{ display:"flex", gap:5 }}>
             <button onClick={()=>setEditing(!editing)} style={{...S.iconBtn, color: editing ? "var(--accent)" : "var(--text-muted)"}} title="Edit"><I.Edit /></button>
             <button onClick={copy} style={S.iconBtn} title="Copy">{copied ? "✓" : <I.Copy />}</button>
+            {onVersions && <button onClick={()=>{onVersions(entry);onClose();}} style={S.iconBtn} title="Version history"><I.Eye /></button>}
             <button onClick={onPin} style={{...S.iconBtn, color: isPinned ? "var(--accent)" : "var(--text-muted)"}} title={isPinned ? "Unpin" : "Pin"}>
               {isPinned ? <I.Unpin /> : <I.Pin />}
             </button>
@@ -317,19 +232,21 @@ function MentionDropdown({ entries, filter, onSelect }) {
 }
 
 // ── GitHub File Preview ──────────────────────────────────────────
-function FilePreview({ file, repoLabel, onImport, onBack }) {
+function FilePreview({ file, repoLabel, repoId, onImport, onBack }) {
   const ext = file.name.includes(".") ? "." + file.name.split(".").pop() : "";
   const [key, setKey] = useState(`${repoLabel}:${file.path}`);
   const [tags, setTags] = useState(`github, ${repoLabel}${ext ? ", " + ext : ""}`);
   const [imported, setImported] = useState(false);
 
-  const doImport = () => {
-    onImport({
-      id: uid(), key: key.trim(), value: file.content,
-      tags: tags.split(",").map(t => t.trim()).filter(Boolean),
-      created: Date.now(),
-    });
-    setImported(true);
+  const doImport = async () => {
+    try {
+      const entry = await api.github.importFile(
+        repoId, file.path, key.trim(),
+        tags.split(",").map(t => t.trim()).filter(Boolean)
+      );
+      onImport(entry);
+      setImported(true);
+    } catch (e) { alert(e.message); }
   };
 
   return (
@@ -362,21 +279,18 @@ function FilePreview({ file, repoLabel, onImport, onBack }) {
 }
 
 // ── GitHub Tree Browser ─────────────────────────────────────────
-function GitHubTree({ owner, repo, pat, onImport }) {
+function GitHubTree({ repoId, owner, repo, onImport }) {
   const [items, setItems] = useState([]);
   const [path, setPath] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [preview, setPreview] = useState(null); // { name, path, content, size }
+  const [preview, setPreview] = useState(null);
   const repoLabel = `${owner}/${repo}`;
 
   const fetchDir = useCallback(async (dirPath) => {
     setLoading(true); setError(null);
     try {
-      const endpoint = dirPath
-        ? `/repos/${owner}/${repo}/contents/${encodeURIComponent(dirPath)}`
-        : `/repos/${owner}/${repo}/contents`;
-      const data = await ghFetch(endpoint, pat);
+      const data = await api.github.browseTree(repoId, dirPath);
       const sorted = [...data].sort((a, b) => {
         if (a.type === "dir" && b.type !== "dir") return -1;
         if (a.type !== "dir" && b.type === "dir") return 1;
@@ -385,7 +299,7 @@ function GitHubTree({ owner, repo, pat, onImport }) {
       setItems(sorted);
     } catch (e) { setError(e.message); }
     setLoading(false);
-  }, [owner, repo, pat]);
+  }, [repoId]);
 
   useEffect(() => { fetchDir(path); }, [path, fetchDir]);
 
@@ -393,8 +307,8 @@ function GitHubTree({ owner, repo, pat, onImport }) {
     if (item.size > 1048576) { setError("File too large (>1MB) to preview"); return; }
     setLoading(true); setError(null);
     try {
-      const content = await ghFileContent(owner, repo, item.path, pat);
-      setPreview({ name: item.name, path: item.path, content, size: item.size });
+      const file = await api.github.getFile(repoId, item.path);
+      setPreview({ name: item.name, path: item.path, content: file.content, size: item.size });
     } catch (e) { setError(e.message); }
     setLoading(false);
   };
@@ -405,7 +319,7 @@ function GitHubTree({ owner, repo, pat, onImport }) {
   }))];
 
   if (preview) {
-    return <FilePreview file={preview} repoLabel={repoLabel} onImport={onImport} onBack={() => setPreview(null)} />;
+    return <FilePreview file={preview} repoLabel={repoLabel} repoId={repoId} onImport={onImport} onBack={() => setPreview(null)} />;
   }
 
   return (
@@ -479,8 +393,8 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
     const [owner, repo] = parts;
     setConnecting(true); setError(null);
     try {
-      await ghFetch(`/repos/${owner}/${repo}`, pat.trim());
-      onAddRepo({ owner, repo, pat: pat.trim(), addedAt: Date.now() });
+      const connected = await api.github.connect(owner, repo, pat.trim());
+      onAddRepo(connected);
       setOwnerRepo(""); setPat("");
     } catch (e) { setError(e.message); }
     setConnecting(false);
@@ -543,12 +457,12 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
                     <div>
                       <span style={{ fontFamily:"var(--font-mono)", fontSize:13, fontWeight:700, color:"var(--accent)" }}>{r.owner}/{r.repo}</span>
                       <div style={{ fontSize:10, color:"var(--text-muted)", marginTop:2 }}>
-                        PAT: ····{r.pat.slice(-4)} · added {timeAgo(r.addedAt)}
+                        PAT: {r.pat_masked} · added {timeAgo(new Date(r.added_at).getTime())}
                       </div>
                     </div>
                     <div style={{ display:"flex", gap:6 }}>
                       <button onClick={() => browse(r)} style={{...S.btnS, padding:"5px 12px", fontSize:11}}>Browse</button>
-                      <button onClick={() => onRemoveRepo(i)} style={{...S.iconBtn, color:"#e55"}}><I.Trash /></button>
+                      <button onClick={() => onRemoveRepo(r.id)} style={{...S.iconBtn, color:"#e55"}}><I.Trash /></button>
                     </div>
                   </div>
                 ))
@@ -560,7 +474,7 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
             </div>
           </div>
         ) : (
-          <GitHubTree owner={activeRepo.owner} repo={activeRepo.repo} pat={activeRepo.pat} onImport={onImport} />
+          <GitHubTree repoId={activeRepo.id} owner={activeRepo.owner} repo={activeRepo.repo} onImport={onImport} />
         )}
       </div>
     </div>
@@ -570,58 +484,357 @@ function GitHubModal({ onClose, ghRepos, onAddRepo, onRemoveRepo, onImport }) {
 // ══════════════════════════════════════════════════════════════════
 // ── MAIN APP ─────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════
+// ── Login Screen ────────────────────────────────────────────────
+function LoginScreen({ onAuth }) {
+  const [mode, setMode] = useState("login");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const r = useRef(null);
+  useEffect(() => { r.current?.focus(); }, []);
+
+  const submit = async () => {
+    if (!username.trim() || !password.trim()) return;
+    setLoading(true); setError(null);
+    try {
+      const res = mode === "login"
+        ? await api.auth.login(username.trim(), password.trim())
+        : await api.auth.register(username.trim(), password.trim());
+      setToken(res.token);
+      onAuth(res);
+    } catch (e) { setError(e.message); }
+    setLoading(false);
+  };
+
+  return (
+    <div style={{ height:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"#0c0e13", fontFamily:"'Outfit',sans-serif" }}>
+      <div style={{ background:"#14161d", borderRadius:14, border:"1px solid #222639", width:"min(380px,90vw)", padding:28 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:20 }}>
+          <I.Db />
+          <span style={{ fontSize:18, fontWeight:800, color:"#e2e5ef" }}>Ascend Vault</span>
+        </div>
+        <div style={{ display:"flex", gap:8, marginBottom:16 }}>
+          <button onClick={()=>setMode("login")} style={{...S.btnS, flex:1, background:mode==="login"?"var(--accent-dim)":"transparent", color:mode==="login"?"var(--accent)":"var(--text-muted)"}}>Login</button>
+          <button onClick={()=>setMode("register")} style={{...S.btnS, flex:1, background:mode==="register"?"var(--accent-dim)":"transparent", color:mode==="register"?"var(--accent)":"var(--text-muted)"}}>Register</button>
+        </div>
+        <label style={S.label}>Username</label>
+        <input ref={r} value={username} onChange={e=>setUsername(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
+        <label style={S.label}>Password</label>
+        <input type="password" value={password} onChange={e=>setPassword(e.target.value)} style={S.input} onKeyDown={e=>e.key==="Enter"&&submit()} />
+        {error && <div style={{ marginTop:10, fontSize:11.5, color:"#e55" }}>{error}</div>}
+        <button onClick={submit} disabled={loading} style={{...S.btnP, width:"100%", justifyContent:"center", marginTop:16}}>
+          {loading ? "..." : mode === "login" ? "Login" : "Create Account"}
+        </button>
+        <button onClick={()=>onAuth(null)} style={{...S.btnS, width:"100%", marginTop:8, textAlign:"center", justifyContent:"center", display:"flex"}}>
+          Skip (no auth)
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── Upload Modal ────────────────────────────────────────────────
+function UploadModal({ onClose, onUpload }) {
+  const [dragging, setDragging] = useState(false);
+  const [file, setFile] = useState(null);
+  const [key, setKey] = useState("");
+  const [tags, setTags] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const fileRef = useRef(null);
+
+  const handleFile = (f) => {
+    setFile(f);
+    if (!key) setKey(f.name);
+  };
+
+  const submit = async () => {
+    if (!file) return;
+    setUploading(true);
+    try {
+      const entry = await api.entries.upload(file, key || null, tags || null);
+      onUpload(entry);
+      onClose();
+    } catch (e) { alert(e.message); }
+    setUploading(false);
+  };
+
+  return (
+    <div style={{ position:"fixed", inset:0, zIndex:200, background:"rgba(0,0,0,0.55)", backdropFilter:"blur(10px)", display:"flex", alignItems:"center", justifyContent:"center" }} onClick={onClose}>
+      <div onClick={e=>e.stopPropagation()} style={{ background:"var(--surface)", borderRadius:14, border:"1px solid var(--border)", width:"min(440px,90vw)", padding:24 }}>
+        <h3 style={{ margin:"0 0 14px", fontSize:16, fontWeight:800, color:"var(--text)", fontFamily:"var(--font-display)" }}>Upload File</h3>
+        <div
+          onDragOver={e=>{e.preventDefault();setDragging(true);}}
+          onDragLeave={()=>setDragging(false)}
+          onDrop={e=>{e.preventDefault();setDragging(false);if(e.dataTransfer.files[0])handleFile(e.dataTransfer.files[0]);}}
+          onClick={()=>fileRef.current?.click()}
+          style={{ padding:30, borderRadius:10, border:`2px dashed ${dragging?"var(--accent)":"var(--border)"}`, background:dragging?"var(--accent-dim)":"var(--bg-deep)", textAlign:"center", cursor:"pointer", transition:"all 0.15s" }}
+        >
+          <input ref={fileRef} type="file" style={{display:"none"}} onChange={e=>{if(e.target.files[0])handleFile(e.target.files[0]);}} />
+          {file ? (
+            <div style={{ fontSize:13, color:"var(--text)" }}><I.FileIcon /> {file.name} ({(file.size/1024).toFixed(1)} KB)</div>
+          ) : (
+            <div style={{ fontSize:12, color:"var(--text-muted)" }}>Drop a file here or click to browse<br/><span style={{fontSize:10}}>Text/UTF-8 files only, max 10MB</span></div>
+          )}
+        </div>
+        <label style={S.label}>Vault Key</label>
+        <input value={key} onChange={e=>setKey(e.target.value)} placeholder="e.g. my-config" style={S.input} />
+        <label style={S.label}>Tags <span style={{fontWeight:400}}>(comma-separated)</span></label>
+        <input value={tags} onChange={e=>setTags(e.target.value)} placeholder="e.g. upload, config" style={S.input} />
+        <div style={{ display:"flex", gap:8, marginTop:18, justifyContent:"flex-end" }}>
+          <button onClick={onClose} style={S.btnS}>Cancel</button>
+          <button onClick={submit} disabled={!file||uploading} style={{...S.btnP, opacity:(!file||uploading)?0.4:1}}>{uploading?"Uploading...":"Upload"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Version History Modal ───────────────────────────────────────
+function VersionModal({ entry, onClose, onRevert }) {
+  const [versions, setVersions] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    api.entries.versions(entry.id).then(v => { setVersions(v); setLoading(false); });
+  }, [entry.id]);
+
+  const doRevert = async (ver) => {
+    const updated = await api.entries.revert(entry.id, ver);
+    onRevert(updated);
+    onClose();
+  };
+
+  return (
+    <div style={{ position:"fixed", inset:0, zIndex:200, background:"rgba(0,0,0,0.55)", backdropFilter:"blur(10px)", display:"flex", alignItems:"center", justifyContent:"center" }} onClick={onClose}>
+      <div onClick={e=>e.stopPropagation()} style={{ background:"var(--surface)", borderRadius:14, border:"1px solid var(--border)", width:"min(600px,94vw)", maxHeight:"80vh", display:"flex", flexDirection:"column", overflow:"hidden" }}>
+        <div style={{ padding:"14px 18px", borderBottom:"1px solid var(--border)", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+          <span style={{ fontSize:15, fontWeight:800, fontFamily:"var(--font-display)" }}>Version History — {entry.key}</span>
+          <button onClick={onClose} style={S.iconBtn}><I.X /></button>
+        </div>
+        <div style={{ flex:1, overflow:"auto", display:"flex" }}>
+          <div style={{ width:200, borderRight:"1px solid var(--border)", overflow:"auto" }}>
+            {loading ? <div style={{padding:20,color:"var(--text-muted)",fontSize:12}}>Loading...</div> :
+              versions.map(v => (
+                <div key={v.version} onClick={()=>setSelected(v)} style={{
+                  padding:"10px 14px", cursor:"pointer", borderBottom:"1px solid var(--border)",
+                  background: selected?.version===v.version ? "var(--accent-dim)" : "transparent",
+                }}
+                onMouseEnter={e=>{if(selected?.version!==v.version)e.currentTarget.style.background="var(--surface-hover)";}}
+                onMouseLeave={e=>{if(selected?.version!==v.version)e.currentTarget.style.background="transparent";}}
+                >
+                  <div style={{ fontSize:12, fontWeight:700, color:"var(--accent)", fontFamily:"var(--font-mono)" }}>v{v.version}</div>
+                  <div style={{ fontSize:10, color:"var(--text-muted)" }}>{new Date(v.created_at).toLocaleString()}</div>
+                  <div style={{ display:"flex", gap:3, flexWrap:"wrap", marginTop:4 }}>{v.tags.slice(0,3).map(t=><Tag key={t} tag={t} />)}</div>
+                </div>
+              ))
+            }
+          </div>
+          <div style={{ flex:1, padding:16, overflow:"auto" }}>
+            {selected ? (
+              <div>
+                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
+                  <span style={{ fontSize:13, fontWeight:700, color:"var(--text)" }}>Version {selected.version}</span>
+                  {selected.version !== versions[0]?.version && (
+                    <button onClick={()=>doRevert(selected.version)} style={{...S.btnS, padding:"5px 12px", fontSize:11, color:"var(--accent)"}}>Revert to this</button>
+                  )}
+                </div>
+                <pre style={{ padding:14, borderRadius:10, background:"var(--bg-deep)", border:"1px solid var(--border)", fontFamily:"var(--font-mono)", fontSize:11.5, lineHeight:1.6, color:"var(--text-secondary)", whiteSpace:"pre-wrap", wordBreak:"break-word" }}>
+                  {selected.value}
+                </pre>
+              </div>
+            ) : (
+              <div style={{ padding:30, textAlign:"center", color:"var(--text-muted)", fontSize:12 }}>Select a version to view</div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Session Picker ──────────────────────────────────────────────
+function SessionPicker({ sessions, activeId, onSelect, onNew, onDelete }) {
+  return (
+    <div style={{ borderBottom:"1px solid var(--border)", maxHeight:200, overflow:"auto" }}>
+      <div style={{ padding:"6px 14px", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+        <span style={{ fontSize:9, fontWeight:700, color:"var(--text-muted)", letterSpacing:1, textTransform:"uppercase" }}>Sessions</span>
+        <button onClick={onNew} style={{...S.iconBtn, padding:3, border:"none"}} title="New session"><I.Plus /></button>
+      </div>
+      {sessions.map(s => (
+        <div key={s.id} onClick={()=>onSelect(s.id)} style={{
+          padding:"7px 14px", cursor:"pointer", display:"flex", justifyContent:"space-between", alignItems:"center",
+          borderBottom:"1px solid var(--border)", background: s.id===activeId ? "var(--accent-dim)" : "transparent",
+        }}
+        onMouseEnter={e=>{if(s.id!==activeId)e.currentTarget.style.background="var(--surface-hover)";}}
+        onMouseLeave={e=>{if(s.id!==activeId)e.currentTarget.style.background="transparent";}}
+        >
+          <div>
+            <div style={{ fontSize:11.5, fontWeight:600, color: s.id===activeId?"var(--accent)":"var(--text-secondary)", whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis", maxWidth:180 }}>{s.title || "Untitled"}</div>
+            <div style={{ fontSize:9, color:"var(--text-muted)" }}>{timeAgo(new Date(s.created_at).getTime())}</div>
+          </div>
+          <button onClick={ev=>{ev.stopPropagation();onDelete(s.id);}} style={{...S.iconBtn, padding:3, border:"none", color:"var(--text-muted)"}}><I.Trash /></button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function AscendVault() {
+  const [authed, setAuthed] = useState(!!getToken());
   const [entries, setEntries] = useState([]);
   const [messages, setMessages] = useState([]);
   const [pinnedIds, setPinnedIds] = useState([]);
+  const [sessionId, setSessionId] = useState(null);
+  const [sessions, setSessions] = useState([]);
+  const [showSessions, setShowSessions] = useState(false);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [streaming, setStreaming] = useState("");
   const [search, setSearch] = useState("");
   const [showAdd, setShowAdd] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
   const [viewEntry, setViewEntry] = useState(null);
+  const [viewVersions, setViewVersions] = useState(null);
   const [mention, setMention] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [showGitHub, setShowGitHub] = useState(false);
   const [ghRepos, setGhRepos] = useState([]);
+  const [selected, setSelected] = useState(new Set());
+  const [selectMode, setSelectMode] = useState(false);
   const chatEndRef = useRef(null);
   const inputRef = useRef(null);
 
-  useEffect(() => {
-    Promise.all([sGet(STORAGE_KEY), sGet(CHAT_KEY), sGet(PINNED_KEY), sGet(GITHUB_KEY)]).then(([e, c, p, g]) => {
-      setEntries(e || []); setMessages(c || []); setPinnedIds(p || []); setGhRepos(g || []); setLoaded(true);
-    });
+  const reload = useCallback(async () => {
+    const [e, p, g, s] = await Promise.all([
+      api.entries.list(),
+      api.pins.list(),
+      api.github.listRepos(),
+      api.chat.sessions(),
+    ]);
+    setEntries(e || []);
+    setPinnedIds(p || []);
+    setGhRepos(g || []);
+    setSessions(s || []);
+    setLoaded(true);
   }, []);
 
+  useEffect(() => { reload(); }, [reload]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior:"smooth" }); }, [messages, loading]);
 
-  const save = useCallback((ents, msgs, pins) => {
-    sSet(STORAGE_KEY, ents); sSet(CHAT_KEY, msgs); sSet(PINNED_KEY, pins);
-  }, []);
+  const addEntry = async ({ key, value, tags }) => {
+    const entry = await api.entries.create(key, value, tags);
+    setEntries(prev => [entry, ...prev]);
+  };
 
-  const addEntry = (entry) => { const next = [entry, ...entries]; setEntries(next); save(next, messages, pinnedIds); };
-  const deleteEntry = (id) => { const next = entries.filter(e=>e.id!==id); const np = pinnedIds.filter(p=>p!==id); setEntries(next); setPinnedIds(np); save(next, messages, np); };
-  const editEntry = (id, updates) => { const next = entries.map(e=>e.id===id?{...e,...updates}:e); setEntries(next); save(next, messages, pinnedIds); };
-  const togglePin = (id) => { const next = pinnedIds.includes(id)?pinnedIds.filter(p=>p!==id):[...pinnedIds,id]; setPinnedIds(next); save(entries, messages, next); };
+  const deleteEntry = async (id) => {
+    await api.entries.delete(id);
+    setEntries(prev => prev.filter(e => e.id !== id));
+    setPinnedIds(prev => prev.filter(p => p !== id));
+  };
+
+  const editEntry = async (id, updates) => {
+    const updated = await api.entries.update(id, updates.value, updates.tags);
+    setEntries(prev => prev.map(e => e.id === id ? updated : e));
+  };
+
+  const togglePin = async (id) => {
+    if (pinnedIds.includes(id)) {
+      await api.pins.unpin(id);
+      setPinnedIds(prev => prev.filter(p => p !== id));
+    } else {
+      await api.pins.pin(id);
+      setPinnedIds(prev => [...prev, id]);
+    }
+  };
 
   const sendMessage = useCallback(async (text) => {
     const msg = text || input.trim();
     if (!msg || loading) return;
     setInput(""); setMention(null);
-    const userMsg = { role:"user", text:msg, ts:Date.now() };
-    const updated = [...messages, userMsg];
-    setMessages(updated); setLoading(true);
-    try {
-      const reply = await askClaude(updated, entries, pinnedIds);
-      const botMsg = { role:"assistant", text:reply, ts:Date.now() };
-      const final = [...updated, botMsg];
-      setMessages(final); save(entries, final, pinnedIds);
-    } catch(err) {
-      const errMsg = { role:"assistant", text:`Error: ${err.message}`, ts:Date.now() };
-      const final = [...updated, errMsg];
-      setMessages(final); save(entries, final, pinnedIds);
-    }
-    setLoading(false); inputRef.current?.focus();
-  }, [input, loading, messages, entries, pinnedIds, save]);
+    const userMsg = { role:"user", text:msg, created_at: new Date().toISOString() };
+    setMessages(prev => [...prev, userMsg]);
+    setLoading(true); setStreaming("");
+
+    // Use streaming
+    const streamingMsg = { role:"assistant", text:"", created_at: new Date().toISOString() };
+    setMessages(prev => [...prev, streamingMsg]);
+    let fullText = "";
+
+    api.chat.sendStream(msg, sessionId,
+      (chunk) => {
+        // SSE data chunks — filter out JSON metadata
+        try { const j = JSON.parse(chunk); if (j.session_id) { setSessionId(j.session_id); return; } } catch {}
+        fullText += chunk;
+        setMessages(prev => {
+          const copy = [...prev];
+          copy[copy.length - 1] = { ...copy[copy.length - 1], text: fullText };
+          return copy;
+        });
+      },
+      (sid) => {
+        setLoading(false);
+        setStreaming("");
+        // Refresh sessions list
+        api.chat.sessions().then(s => setSessions(s || []));
+        // Refresh entries in case Ace used tools
+        api.entries.list().then(e => setEntries(e || []));
+        inputRef.current?.focus();
+      },
+      (err) => {
+        setMessages(prev => {
+          const copy = [...prev];
+          copy[copy.length - 1] = { ...copy[copy.length - 1], text: `Error: ${err.message}` };
+          return copy;
+        });
+        setLoading(false);
+      }
+    );
+  }, [input, loading, sessionId]);
+
+  const switchSession = async (sid) => {
+    if (sid === sessionId) return;
+    setSessionId(sid);
+    const msgs = await api.chat.messages(sid);
+    setMessages(msgs || []);
+  };
+
+  const newSession = () => {
+    setSessionId(null);
+    setMessages([]);
+  };
+
+  const deleteSession = async (sid) => {
+    await api.chat.deleteSession(sid);
+    setSessions(prev => prev.filter(s => s.id !== sid));
+    if (sid === sessionId) newSession();
+  };
+
+  // Bulk operations
+  const toggleSelect = (id) => {
+    setSelected(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const bulkDelete = async () => {
+    if (selected.size === 0) return;
+    await api.entries.bulkDelete([...selected]);
+    setEntries(prev => prev.filter(e => !selected.has(e.id)));
+    setPinnedIds(prev => prev.filter(p => !selected.has(p)));
+    setSelected(new Set());
+    setSelectMode(false);
+  };
+
+  const bulkAddTag = async (tag) => {
+    if (selected.size === 0 || !tag) return;
+    await api.entries.bulkTag([...selected], [tag], []);
+    await reload();
+    setSelected(new Set());
+  };
 
   const handleInput = (val) => {
     setInput(val);
@@ -639,13 +852,24 @@ export default function AscendVault() {
     setMention(null); inputRef.current?.focus();
   };
 
-  const clearChat = () => { setMessages([]); save(entries, [], pinnedIds); };
+  const clearChat = async () => {
+    if (sessionId) {
+      try { await api.chat.deleteSession(sessionId); } catch {}
+      setSessions(prev => prev.filter(s => s.id !== sessionId));
+    }
+    setMessages([]);
+    setSessionId(null);
+  };
 
   const filtered = entries.filter(e => {
     if (!search) return true;
     const q = search.toLowerCase();
     return e.key.toLowerCase().includes(q) || e.value.toLowerCase().includes(q) || e.tags.some(t=>t.toLowerCase().includes(q));
   });
+
+  if (!authed && !getToken()) {
+    return <LoginScreen onAuth={(res) => { setAuthed(true); }} />;
+  }
 
   if (!loaded) return (
     <div style={{ height:"100vh", display:"flex", alignItems:"center", justifyContent:"center", background:"#0c0e13", color:"#5c6378", fontFamily:"'Outfit',sans-serif", fontSize:14, gap:10 }}>
@@ -690,7 +914,9 @@ export default function AscendVault() {
                 <span style={{ fontSize:14, fontWeight:800, fontFamily:"var(--font-display)", letterSpacing:-0.3 }}>Ascend Vault</span>
                 <span style={{ fontSize:9, padding:"2px 6px", borderRadius:12, background:"var(--accent-dim)", color:"var(--accent)", fontWeight:700, fontFamily:"var(--font-mono)" }}>{entries.length}</span>
               </div>
+              <button onClick={()=>setShowUpload(true)} style={{...S.iconBtn, padding:"5px 8px"}} title="Upload File"><I.FileIcon /></button>
               <button onClick={()=>setShowGitHub(true)} style={{...S.iconBtn, padding:"5px 8px"}} title="GitHub Import"><I.GitHub /></button>
+              <button onClick={()=>{setSelectMode(!selectMode);setSelected(new Set());}} style={{...S.iconBtn, padding:"5px 8px", color:selectMode?"var(--accent)":"var(--text-muted)"}} title="Select mode"><I.Eye /></button>
               <button onClick={()=>setShowAdd(true)} style={{...S.btnP, padding:"5px 10px", fontSize:11, borderRadius:7}}><I.Plus /> New</button>
             </div>
             <div style={{ position:"relative" }}>
@@ -698,6 +924,24 @@ export default function AscendVault() {
               <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search vault..." style={{...S.input, paddingLeft:30, fontSize:12}} />
             </div>
           </div>
+
+          {/* Bulk actions bar */}
+          {selectMode && selected.size > 0 && (
+            <div style={{ padding:"8px 14px", borderBottom:"1px solid var(--border)", display:"flex", gap:6, alignItems:"center", flexWrap:"wrap" }}>
+              <span style={{ fontSize:10, fontWeight:700, color:"var(--accent)", fontFamily:"var(--font-mono)" }}>{selected.size} selected</span>
+              <button onClick={bulkDelete} style={{...S.btnS, padding:"4px 10px", fontSize:10, color:"#e55", borderColor:"#e55"}}>Delete</button>
+              <button onClick={()=>{const t=prompt("Add tag:");if(t)bulkAddTag(t.trim());}} style={{...S.btnS, padding:"4px 10px", fontSize:10}}>+ Tag</button>
+              <button onClick={()=>window.open(api.entries.exportJson([...selected]))} style={{...S.btnS, padding:"4px 10px", fontSize:10}}>Export</button>
+            </div>
+          )}
+
+          {/* Export bar */}
+          {!selectMode && entries.length > 0 && (
+            <div style={{ padding:"4px 14px", borderBottom:"1px solid var(--border)", display:"flex", gap:6 }}>
+              <button onClick={()=>window.open(api.entries.exportJson())} style={{...S.btnS, padding:"3px 8px", fontSize:9}}>Export JSON</button>
+              <button onClick={()=>window.open(api.entries.exportCsv())} style={{...S.btnS, padding:"3px 8px", fontSize:9}}>Export CSV</button>
+            </div>
+          )}
 
           {pinnedIds.length > 0 && (
             <div style={{ borderBottom:"1px solid var(--border)" }}>
@@ -726,18 +970,22 @@ export default function AscendVault() {
               </div>
             ) : (
               filtered.map(e => (
-                <div key={e.id} onClick={()=>setViewEntry(e)} style={{
+                <div key={e.id} onClick={()=>selectMode?toggleSelect(e.id):setViewEntry(e)} style={{
                   padding:"10px 14px", cursor:"pointer", borderBottom:"1px solid var(--border)",
-                  background: pinnedIds.includes(e.id) ? "var(--accent-dim)" : "transparent", transition:"background 0.1s",
+                  background: selected.has(e.id) ? "rgba(91,138,245,0.18)" : pinnedIds.includes(e.id) ? "var(--accent-dim)" : "transparent", transition:"background 0.1s",
                 }}
-                onMouseEnter={ev=>{if(!pinnedIds.includes(e.id))ev.currentTarget.style.background="var(--surface-hover)";}}
-                onMouseLeave={ev=>{if(!pinnedIds.includes(e.id))ev.currentTarget.style.background="transparent";}}
+                onMouseEnter={ev=>{if(!pinnedIds.includes(e.id)&&!selected.has(e.id))ev.currentTarget.style.background="var(--surface-hover)";}}
+                onMouseLeave={ev=>{if(!pinnedIds.includes(e.id)&&!selected.has(e.id))ev.currentTarget.style.background="transparent";}}
                 >
                   <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:4 }}>
-                    <span style={{ fontFamily:"var(--font-mono)", fontSize:12, fontWeight:700, color:"var(--accent)", letterSpacing:-0.2 }}>{e.key}</span>
+                    <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+                      {selectMode && <input type="checkbox" checked={selected.has(e.id)} onChange={()=>toggleSelect(e.id)} onClick={ev=>ev.stopPropagation()} style={{ accentColor:"var(--accent)" }} />}
+                      <span style={{ fontFamily:"var(--font-mono)", fontSize:12, fontWeight:700, color:"var(--accent)", letterSpacing:-0.2 }}>{e.key}</span>
+                      {e.version > 1 && <span style={{ fontSize:8, padding:"1px 4px", borderRadius:8, background:"var(--accent-dim)", color:"var(--accent)", fontWeight:700, fontFamily:"var(--font-mono)" }}>v{e.version}</span>}
+                    </div>
                     <div style={{ display:"flex", alignItems:"center", gap:6 }}>
                       <button onClick={ev=>{ev.stopPropagation();togglePin(e.id);}} style={{...S.iconBtn, padding:3, border:"none", color:pinnedIds.includes(e.id)?"var(--accent)":"var(--text-muted)"}} title="Pin"><I.Pin /></button>
-                      <span style={{ fontSize:9, color:"var(--text-muted)" }}>{timeAgo(e.created)}</span>
+                      <span style={{ fontSize:9, color:"var(--text-muted)" }}>{timeAgo(new Date(e.created_at).getTime())}</span>
                     </div>
                   </div>
                   <p style={{ fontSize:11.5, color:"var(--text-secondary)", lineHeight:1.4, margin:0, display:"-webkit-box", WebkitLineClamp:2, WebkitBoxOrient:"vertical", overflow:"hidden" }}>{e.value}</p>
@@ -767,12 +1015,26 @@ export default function AscendVault() {
                 </span>
               )}
             </div>
-            {messages.length > 0 && (
-              <button onClick={clearChat} style={{...S.iconBtn, fontSize:10, padding:"4px 10px", fontFamily:"var(--font-display)", fontWeight:600, gap:4, display:"flex", alignItems:"center"}}>
-                <I.Trash /> Clear
+            <div style={{ display:"flex", gap:6 }}>
+              {sessions.length > 0 && (
+                <button onClick={()=>setShowSessions(!showSessions)} style={{...S.iconBtn, fontSize:10, padding:"4px 10px", fontFamily:"var(--font-display)", fontWeight:600, gap:4, display:"flex", alignItems:"center", color:showSessions?"var(--accent)":"var(--text-muted)"}}>
+                  <I.Folder /> {sessions.length}
+                </button>
+              )}
+              <button onClick={newSession} style={{...S.iconBtn, fontSize:10, padding:"4px 10px", fontFamily:"var(--font-display)", fontWeight:600, gap:4, display:"flex", alignItems:"center"}}>
+                <I.Plus /> New
               </button>
-            )}
+              {messages.length > 0 && (
+                <button onClick={clearChat} style={{...S.iconBtn, fontSize:10, padding:"4px 10px", fontFamily:"var(--font-display)", fontWeight:600, gap:4, display:"flex", alignItems:"center"}}>
+                  <I.Trash /> Clear
+                </button>
+              )}
+            </div>
           </div>
+
+          {showSessions && sessions.length > 0 && (
+            <SessionPicker sessions={sessions} activeId={sessionId} onSelect={switchSession} onNew={newSession} onDelete={deleteSession} />
+          )}
 
           <div style={{ flex:1, overflow:"auto", padding:"16px 18px", display:"flex", flexDirection:"column", gap:10 }}>
             {messages.length === 0 && (
@@ -836,13 +1098,18 @@ export default function AscendVault() {
       </div>
 
       {showAdd && <AddModal onClose={()=>setShowAdd(false)} onAdd={addEntry} />}
-      {viewEntry && <EntryOverlay entry={viewEntry} onClose={()=>setViewEntry(null)} onDelete={deleteEntry} onPin={()=>togglePin(viewEntry.id)} isPinned={pinnedIds.includes(viewEntry.id)} onEdit={editEntry} />}
+      {showUpload && <UploadModal onClose={()=>setShowUpload(false)} onUpload={(entry)=>setEntries(prev=>[entry,...prev])} />}
+      {viewEntry && <EntryOverlay entry={viewEntry} onClose={()=>setViewEntry(null)} onDelete={deleteEntry} onPin={()=>togglePin(viewEntry.id)} isPinned={pinnedIds.includes(viewEntry.id)} onEdit={editEntry} onVersions={setViewVersions} />}
+      {viewVersions && <VersionModal entry={viewVersions} onClose={()=>setViewVersions(null)} onRevert={(updated)=>{setEntries(prev=>prev.map(e=>e.id===updated.id?updated:e));}} />}
       {showGitHub && <GitHubModal
         onClose={() => setShowGitHub(false)}
         ghRepos={ghRepos}
-        onAddRepo={(r) => { const next = [...ghRepos, r]; setGhRepos(next); sSet(GITHUB_KEY, next); }}
-        onRemoveRepo={(i) => { const next = ghRepos.filter((_, idx) => idx !== i); setGhRepos(next); sSet(GITHUB_KEY, next); }}
-        onImport={addEntry}
+        onAddRepo={(r) => setGhRepos(prev => [...prev, r])}
+        onRemoveRepo={async (repoId) => {
+          await api.github.disconnect(repoId);
+          setGhRepos(prev => prev.filter(r => r.id !== repoId));
+        }}
+        onImport={(entry) => setEntries(prev => [entry, ...prev])}
       />}
     </>
   );

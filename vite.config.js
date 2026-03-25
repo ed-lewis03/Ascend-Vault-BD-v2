@@ -7,15 +7,9 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     proxy: {
-      '/api/claude': {
-        target: 'https://api.anthropic.com',
+      '/api/vault': {
+        target: 'http://localhost:8501',
         changeOrigin: true,
-        rewrite: (path) => '/v1/messages',
-        headers: {
-          'x-api-key': process.env.ANTHROPIC_API_KEY || '',
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
       },
     },
   },
